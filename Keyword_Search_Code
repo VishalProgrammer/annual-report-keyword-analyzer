@@ -1,0 +1,470 @@
+
+#!/usr/bin/env python3
+"""
+Batch PDF keyword counter with explicit keyword variations.
+
+- Edit `folder_path` to point at the directory containing your PDFs.
+- Optionally set `poppler_path` (Windows) and `tesseract_cmd` if needed.
+- The script prints a compact results table to the terminal (filename + year + counts).
+- Writes a CSV and an Excel workbook (.xlsx) with two sheets:
+    1) Summary (counts per file, includes 'year')
+    2) Contexts (each keyword hit + context + year)
+"""
+
+from pathlib import Path
+import re
+import csv
+import gc
+from datetime import datetime
+
+from PyPDF2 import PdfReader
+from PyPDF2.errors import DependencyError, PdfReadError
+from pdf2image import convert_from_path
+import pytesseract
+
+# Excel writing
+try:
+    from openpyxl import Workbook
+    from openpyxl.utils import get_column_letter
+except Exception:
+    raise SystemExit("This script requires 'openpyxl'. Install with: pip install openpyxl")
+
+# ------------------ USER CONFIG ------------------
+folder_path = Path(r"/Users/XYZ/Documents/Python/Annual Reports/Unilever")
+poppler_path = None  # e.g. r"C:\tools\poppler-23.05.0\Library\bin"
+# pytesseract.pytesseract.tesseract_cmd = r"/opt/homebrew/bin/tesseract"
+
+# Canonical keywords (these become column names). Keep/modify as needed.
+keywords = [
+    "new product",
+    "new market",
+    "acquisition",
+    "digital channel",
+    "e-commerce",
+    "innovation",
+    "efficiency",
+    "cost reduction",
+    "simplify",
+    "productivity",
+    "margin improvement",
+]
+
+# Explicit variations map for each canonical keyword.
+# Edit/add variants as needed. These are regex fragments (case-insensitive matching).
+variations_map = {
+    "new product": [
+        r"new product", r"new products",
+        r"product launch", r"product launches", r"\blaunches?\b", r"\blaunched\b", r"\blaunching\b",
+        r"new offering", r"new offerings"
+    ],
+    "new market": [
+        r"new market", r"new markets",
+        r"market entry", r"market-entry", r"enter new market", r"entering new markets",
+        r"emerging market", r"emerging markets"
+    ],
+    "acquisition": [
+        r"acquisition", r"acquisitions",
+        r"\bacquire\b", r"\bacquires\b", r"\bacquired\b", r"\bacquiring\b",
+        r"merger", r"mergers", r"\bm&a\b", r"buyout", r"purchase", r"purchased"
+    ],
+    "digital channel": [
+        r"digital channel", r"digital channels",
+        r"digital platform", r"digital platforms",
+        r"online channel", r"online channels", r"online platform", r"online platforms",
+        r"omnichannel", r"omni-channel"
+    ],
+    "e-commerce": [
+        r"e-commerce", r"ecommerce", r"e commerce",
+        r"online sales", r"online selling", r"web sales", r"digital commerce"
+    ],
+    "innovation": [
+        r"innovation", r"innovations",
+        r"\binnovate\b", r"\binnovates\b", r"\binnovated\b", r"\binnovating\b",
+        r"\binnovative\b", r"research & development", r"\br&d\b", r"\bresearch\b"
+    ],
+    "efficiency": [
+        r"efficiency", r"efficiencies", r"efficient", r"efficiently",
+        r"efficiency improvement", r"efficiency improvements", r"efficiency gains"
+    ],
+    "cost reduction": [
+        r"cost reduction", r"cost reductions",
+        r"cost saving", r"cost savings", r"cost-savings", r"cost-cutting",
+        r"reduce cost", r"reduce costs", r"expense reduction", r"expense savings"
+    ],
+    "simplify": [
+        r"simplify", r"simplifies", r"simplified", r"simplifying",
+        r"simplification", r"simplifications", r"simplify processes"
+    ],
+    "productivity": [
+        r"productivity", r"productivities",
+        r"productivity improvement", r"productivity improvements",
+        r"productivity gains", r"improve productivity"
+    ],
+    "margin improvement": [
+        r"margin improvement", r"margin improvements",
+        r"margin increase", r"margin increases", r"margin expansion",
+        r"margin uplift", r"improve margin", r"improved margins"
+    ],
+}
+# -------------------------------------------------
+
+if not folder_path.exists() or not folder_path.is_dir():
+    raise SystemExit(f"Folder not found: {folder_path}")
+
+# Ask whether to include sentence context (2 before, the hit sentence, 2 after)
+include_context_input = input("Include sentence context (2 before, sentence with hit, 2 after)? [y/N]: ").strip().lower()
+include_context = include_context_input == "y"
+
+# Build compiled patterns from variations_map (canonical key -> compiled regex)
+patterns = {}
+for key in keywords:
+    variants = variations_map.get(key, [re.escape(key)])  # fallback to exact if missing
+    alt = "|".join(variants)
+    # compile with IGNORECASE
+    patterns[key] = re.compile(rf"(?:{alt})", flags=re.IGNORECASE)
+
+# simple sentence splitter
+_sentence_split_re = re.compile(r'(?<=[.!?])\s+')
+
+def split_into_sentences(text):
+    """Split text into sentences using a simple regex; fallback to the whole text if no splits."""
+    if not text:
+        return []
+    text = re.sub(r'\s+', ' ', text).strip()
+    parts = _sentence_split_re.split(text)
+    if len(parts) == 1:
+        return [parts[0].strip()] if parts[0].strip() else []
+    return [p.strip() for p in parts if p.strip()]
+
+def extract_contexts_from_text(text, pattern, before=2, after=2):
+    """
+    Given page-level text and a compiled pattern, return list of context strings.
+    Each context string is up to `before` sentences prior + the sentence with the match +
+    up to `after` sentences after.
+    """
+    contexts = []
+    sentences = split_into_sentences(text)
+    if not sentences:
+        return contexts
+
+    for idx, sent in enumerate(sentences):
+        if pattern.search(sent):
+            start = max(0, idx - before)
+            end = min(len(sentences), idx + after + 1)
+            context_sentences = sentences[start:end]
+            context = " ".join(s.strip() for s in context_sentences)
+            context = re.sub(r'\s+', ' ', context).strip()
+            contexts.append(context)
+    return contexts
+
+# Sanitizer for illegal XML characters (openpyxl)
+_ILLEGAL_EXCEL_RE = re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F]')
+
+def clean_illegal_excel_chars(value):
+    """
+    Remove characters that openpyxl will reject (control chars in ranges 0x00-0x1F,
+    except tab(0x09), newline(0x0A) and carriage return(0x0D)).
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return value
+    return _ILLEGAL_EXCEL_RE.sub("", value)
+
+# ---------------- Year extraction helper (robust for underscores & 2-digit years) ----------------
+from datetime import datetime as _dt
+
+# Match a standalone 4-digit year (1900-2099) ensuring no digit immediately before/after
+_year_re = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
+
+# FY patterns (allow FY, fy, FY_22, FY-2022, etc.)
+_fy_re = re.compile(r'FY[ _-]?(\d{2,4})', flags=re.IGNORECASE)
+
+# Standalone two-digit tokens (not part of a bigger number)
+_two_digit_standalone_re = re.compile(r'(?<!\d)(\d{2})(?!\d)')
+
+def extract_year_from_filename(fname: str) -> str:
+    """
+    Extract a 4-digit year from the filename stem.
+    Returns the year as a 4-digit string, or empty string if none found.
+    """
+    stem = Path(fname).stem
+
+    # 1) Direct 4-digit year (1900-2099)
+    m = _year_re.search(stem)
+    if m:
+        return m.group(0)
+
+    # 2) FY2023 or FY23
+    m = _fy_re.search(stem)
+    if m:
+        y = m.group(1)
+        if len(y) == 4:
+            return y
+        elif len(y) == 2:
+            yy = int(y)
+            curr_two = _dt.now().year % 100
+            return f"20{yy:02d}" if yy <= curr_two else f"19{yy:02d}"
+
+    # 3) Standalone two-digit number (not part of larger numbers)
+    cands = [int(m.group(1)) for m in _two_digit_standalone_re.finditer(stem)]
+    if cands:
+        yy = cands[0]
+        curr_two = _dt.now().year % 100
+        return f"20{yy:02d}" if yy <= curr_two else f"19{yy:02d}"
+
+    return ""
+# --------------------------------------------------------------------
+
+# Find all PDF files in folder (non-recursive)
+pdf_files = sorted([p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"])
+if not pdf_files:
+    raise SystemExit(f"No PDF files found in folder: {folder_path}")
+
+# Prepare results list of dicts for CSV output
+results = []
+
+# Also collect a list of context rows for the Excel "Contexts" sheet:
+# Each element will be a tuple: (filename, keyword, context_text, year)
+contexts_rows = []  # only populated if include_context is True
+
+# Process each PDF file
+for pdf_path in pdf_files:
+    print(f"\nProcessing: {pdf_path.name}")
+
+    # detect year from filename
+    detected_year = extract_year_from_filename(pdf_path.name)
+
+    # --- Robust PDF open / decryption handling ---
+    try:
+        reader = PdfReader(str(pdf_path))
+    except DependencyError:
+        print(f"  ERROR: PDF requires PyCryptodome for AES decryption: {pdf_path.name}")
+        print("  Install it with: python3 -m pip install pycryptodome")
+        print("  Skipping this file.")
+        continue
+    except PdfReadError as e:
+        print(f"  ERROR reading PDF '{pdf_path.name}': {e}")
+        print("  Skipping this file.")
+        continue
+    except Exception as e:
+        print(f"  ERROR opening PDF '{pdf_path.name}': {e}")
+        print("  Skipping this file.")
+        continue
+
+    # handle encrypted files gracefully
+    try:
+        if getattr(reader, "is_encrypted", False):
+            try:
+                # try empty password first
+                decrypted = reader.decrypt("")
+            except Exception:
+                decrypted = 0
+
+            if not decrypted:
+                # prompt user once for a password; leave empty to skip file
+                pwd = input(f"  '{pdf_path.name}' is password-protected. Enter password (leave empty to skip): ").strip()
+                if not pwd:
+                    print("  Skipping file.")
+                    continue
+                try:
+                    dec_result = reader.decrypt(pwd)
+                except Exception as e:
+                    print(f"  Failed to decrypt with provided password: {e}. Skipping file.")
+                    continue
+                if not dec_result:
+                    print("  Wrong password or decryption failed. Skipping file.")
+                    continue
+
+        try:
+            num_pages = len(reader.pages)
+        except Exception as e:
+            print(f"  ERROR reading pages of '{pdf_path.name}': {e}")
+            print("  Skipping this file.")
+            continue
+
+    except Exception as e:
+        print(f"  UNEXPECTED error with '{pdf_path.name}': {e}")
+        print("  Skipping this file.")
+        continue
+
+    print(f"  Pages: {num_pages}")
+
+    # initialize counters for this file
+    counts = {kw: 0 for kw in keywords}
+    contexts_per_kw = {kw: [] for kw in keywords} if include_context else None
+    pages_need_ocr = []
+
+    # First pass: extract text via PyPDF2
+    for i, page in enumerate(reader.pages):
+        text = page.extract_text() or ""
+        if text:
+            # Count matches in extracted text
+            for kw, pattern in patterns.items():
+                matches = pattern.findall(text)
+                counts[kw] += len(matches)
+                # collect contexts if requested
+                if include_context:
+                    found_contexts = extract_contexts_from_text(text, pattern, before=2, after=2)
+                    if found_contexts:
+                        contexts_per_kw[kw].extend(found_contexts)
+        else:
+            pages_need_ocr.append(i)
+
+    # OCR only pages that lacked extractable text
+    if pages_need_ocr:
+        print(f"  OCR required for {len(pages_need_ocr)} page(s); converting one page at a time.")
+        dpi_for_ocr = 150  # lower memory use; raise if accuracy is poor
+
+        for page_index in pages_need_ocr:
+            try:
+                images = convert_from_path(
+                    str(pdf_path),
+                    dpi=dpi_for_ocr,
+                    first_page=page_index + 1,
+                    last_page=page_index + 1,
+                    poppler_path=poppler_path
+                )
+            except Exception as e:
+                print(f"    WARNING converting page {page_index+1}: {e}")
+                continue
+
+            if not images:
+                continue
+            img = images[0]
+            try:
+                ocr_text = pytesseract.image_to_string(img) or ""
+            except Exception as e:
+                print(f"    WARNING OCR failed for page {page_index+1}: {e}")
+                ocr_text = ""
+
+            for kw, pattern in patterns.items():
+                matches = pattern.findall(ocr_text)
+                counts[kw] += len(matches)
+                if include_context:
+                    found_contexts = extract_contexts_from_text(ocr_text, pattern, before=2, after=2)
+                    if found_contexts:
+                        contexts_per_kw[kw].extend(found_contexts)
+
+            # free image memory immediately
+            try:
+                img.close()
+            except Exception:
+                pass
+            del img
+            del images
+            gc.collect()
+
+    # Add to results
+    row = {"filename": pdf_path.name, "year": detected_year}
+    row.update(counts)
+
+    # If contexts were collected, add them to the row as additional columns (inline)
+    if include_context:
+        for kw in keywords:
+            ctxs = contexts_per_kw.get(kw, []) or []
+            # dedupe while preserving order
+            seen = set()
+            deduped = []
+            for c in ctxs:
+                if c not in seen:
+                    deduped.append(c)
+                    seen.add(c)
+            # join into a single cell for the CSV's context column (kept for backward compatibility)
+            cell = " ||| ".join(deduped)
+            cell = re.sub(r'\s+', ' ', cell).strip()
+            row[f"{kw}_contexts"] = cell
+
+            # Also append each context as its own row for the Excel "Contexts" sheet
+            for c in deduped:
+                contexts_rows.append((pdf_path.name, kw, c, detected_year))
+
+    results.append(row)
+
+# --- Sort results by year ascending (then filename) ---
+def _sort_key(r):
+    try:
+        return (int(r.get("year") or 9999), r.get("filename", ""))
+    except Exception:
+        return (9999, r.get("filename", ""))
+results.sort(key=_sort_key)
+
+# --- Print compact summary table to terminal (counts only, no contexts) ---
+print("\n=== Summary ===")
+console_header = ["filename", "year"] + keywords
+print("\t".join(console_header))
+for r in results:
+    values = [str(r.get(h, "")) for h in console_header]
+    print("\t".join(values))
+
+# --- Write CSV to the same folder ---
+timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+csv_name = f"keyword_counts_{timestamp}.csv"
+csv_path = folder_path / csv_name
+
+# Sanitize values for CSV as well (remove illegal control chars)
+csv_fieldnames = ["filename", "year"] + keywords + ([f"{kw}_contexts" for kw in keywords] if include_context else [])
+with csv_path.open("w", newline="", encoding="utf-8") as f:
+    writer = csv.DictWriter(f, fieldnames=csv_fieldnames)
+    writer.writeheader()
+    for r in results:
+        safe_row = {k: (clean_illegal_excel_chars(v) if isinstance(v, str) else v) for k, v in r.items()}
+        # ensure all expected fields exist
+        for field in writer.fieldnames:
+            if field not in safe_row:
+                safe_row[field] = ""
+        writer.writerow(safe_row)
+
+print(f"\nCSV written: {csv_path}")
+
+# --- Write Excel workbook with two sheets: Summary and Contexts ---
+xlsx_name = f"keyword_counts_{timestamp}.xlsx"
+xlsx_path = folder_path / xlsx_name
+
+wb = Workbook()
+default_sheet = wb.active
+default_sheet.title = "Summary"
+
+# Summary sheet: write header and sanitized rows
+ws_summary = default_sheet
+summary_header = ["filename", "year"] + keywords + ([f"{kw}_contexts" for kw in keywords] if include_context else [])
+ws_summary.append(summary_header)
+for r in results:
+    row_values = [r.get(h, "") for h in summary_header]
+    row_values_clean = [clean_illegal_excel_chars(v) for v in row_values]
+    ws_summary.append(row_values_clean)
+
+# Auto-adjust column widths a bit (simple heuristic)
+for i, col_name in enumerate(summary_header, start=1):
+    col_letter = get_column_letter(i)
+    max_len = max((len(str(r.get(col_name, ""))) for r in results), default=len(col_name))
+    ws_summary.column_dimensions[col_letter].width = min(max_len + 2, 60)
+
+# Contexts sheet (now includes year column)
+ws_ctx = wb.create_sheet(title="Contexts")
+ctx_header = ["filename", "keyword", "context", "year"]
+ws_ctx.append(ctx_header)
+if include_context and contexts_rows:
+    # sort contexts by year too
+    contexts_rows.sort(key=lambda x: (int(x[3]) if str(x[3]).isdigit() else 9999, x[0]))
+    for (fname, kw, ctx, yr) in contexts_rows:
+        ws_ctx.append([
+            clean_illegal_excel_chars(fname),
+            clean_illegal_excel_chars(kw),
+            clean_illegal_excel_chars(ctx),
+            clean_illegal_excel_chars(yr),
+        ])
+
+# Column widths for contexts sheet
+ws_ctx.column_dimensions[get_column_letter(1)].width = 30
+ws_ctx.column_dimensions[get_column_letter(2)].width = 20
+ws_ctx.column_dimensions[get_column_letter(3)].width = 100  # context text wide
+ws_ctx.column_dimensions[get_column_letter(4)].width = 12   # year column
+
+try:
+    wb.save(xlsx_path)
+    print(f"Excel workbook written: {xlsx_path}")
+except Exception as e:
+    print(f"ERROR writing Excel workbook: {e}")
+
+print("Done ✅")
